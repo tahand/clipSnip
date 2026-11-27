@@ -221,3 +221,9 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# ClipSnip runtime folders / settings
+/source/
+/target/
+clipsnip.ini
+
