@@ -1,4 +1,4 @@
-"""ClipSnip - split and clip audio/video files in workflow stages."""
+"""ClipSnip - split, clip and loop audio/video files in workflow stages."""
 
-__version__ = "1.2.0"
+__version__ = "1.4.0"
 APP_NAME = "ClipSnip"

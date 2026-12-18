@@ -33,6 +33,9 @@ MANIFEST
 *.spec
 !ClipSnip.spec
 
+# Tascam song backups
+*.001
+
 # Installer logs
 pip-log.txt
 pip-delete-this-directory.txt

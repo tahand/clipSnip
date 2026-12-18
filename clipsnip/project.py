@@ -3,6 +3,9 @@
 A project is a named sub folder of target/. Files move through the stages:
 
     source/  --(1. Split)-->  target/<project>/split/  --(2. Clip)-->  target/<project>/clipped/
+
+Stage 3, Loop, takes a file from any of those folders (or elsewhere) and writes to
+target/<project>/looped/.
 """
 
 from __future__ import annotations
@@ -36,7 +39,9 @@ SPLIT = Stage(1, "split", "Split", "split",
               "Pick a source file, go to the point you want and split it into two files.")
 CLIP = Stage(2, "clip", "Clip", "clipped",
              "Pick a split file, set where it should start and end, and save the clip.")
-STAGES = (SPLIT, CLIP)
+LOOP = Stage(3, "loop", "Loop", "looped",
+             "Pick any file, mark the part to repeat, and save it as a loop.")
+STAGES = (SPLIT, CLIP, LOOP)
 
 
 def sanitize_name(name: str) -> str:
@@ -60,7 +65,7 @@ def check_split(at_ms: int, duration_ms: int) -> None:
 
 def check_clip(start_ms: int, end_ms: int) -> None:
     if end_ms - start_ms < MIN_LENGTH_MS:
-        raise ValueError("The clip's end must be after its start")
+        raise ValueError("The end must be after the start")
 
 
 def media_files(folder: Path) -> list[Path]:
@@ -135,6 +140,16 @@ class Project:
         (out,) = unique_outputs(self.output_dir(CLIP), [media.safe_stem(source)], source.suffix.lower(), taken)
         return media.CutJob(source, start_ms, end_ms, out)
 
+    def loop_inputs(self) -> list[Path]:
+        """Files offered for looping: the most finished ones first."""
+        return self.output_files(CLIP) + self.output_files(SPLIT) + media_files(source_dir())
+
+    def loop_job(self, source: Path, start_ms: int, end_ms: int | None, count: int, gap_ms: int,
+                 taken: Iterable[str] = ()) -> media.LoopJob:
+        (out,) = unique_outputs(self.output_dir(LOOP), [f"{media.safe_stem(source)}_loop"],
+                                source.suffix.lower(), taken)
+        return media.LoopJob(source, start_ms, end_ms, count, gap_ms, out)
+
     def auto_jobs(self, stage: Stage, source: Path, sections: list[tuple[int, int | None]],
                   taken: Iterable[str] = ()) -> list[media.CutJob]:
         """One job per section, written to the stage's output folder."""
@@ -143,7 +158,7 @@ class Project:
         outputs = unique_outputs(self.output_dir(stage), stems, source.suffix.lower(), taken)
         return [media.CutJob(source, start, end, out) for (start, end), out in zip(sections, outputs)]
 
-    def log(self, stage: Stage, jobs: list[media.CutJob], written: list[Path],
+    def log(self, stage: Stage, jobs: list[media.CutJob] | list[media.LoopJob], written: list[Path],
             auto: dict | None = None) -> None:
         """`auto` holds the quiet settings when the cuts were found automatically."""
         entries = []
@@ -165,6 +180,8 @@ class Project:
             entry["start"] = media.format_time(job.start_ms, with_ms=True)
             entry["end"] = "end of file" if job.end_ms is None else media.format_time(job.end_ms, with_ms=True)
             entry["start_ms"], entry["end_ms"] = job.start_ms, job.end_ms
+            if stage == LOOP:
+                entry["loops"], entry["pause_ms"] = job.count, job.gap_ms
         entry["created"] = datetime.now().isoformat(timespec="seconds")
         entries.append(entry)
         self.log_path.write_text(json.dumps(entries, indent=2), encoding="utf-8")

@@ -7,7 +7,7 @@ import pytest
 
 from clipsnip import media, paths
 from clipsnip.project import (
-    CLIP, SPLIT, Project, check_clip, check_split, sanitize_name, unique_outputs,
+    CLIP, LOOP, SPLIT, Project, check_clip, check_split, sanitize_name, unique_outputs,
 )
 
 FFMPEG = media.find_ffmpeg()
@@ -146,3 +146,45 @@ def test_auto_clip_needs_audio(tmp_path):
     subprocess.run([FFMPEG, "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=duration=1", str(src)], check=True)
     with pytest.raises(RuntimeError, match="no audio track"):
         media.find_sound_sections(src, 1, -35)
+
+
+@pytest.mark.parametrize("ext,video", [(".mp4", True), (".webm", True), (".mp3", False), (".wav", False)])
+def test_loop(app_root, ext, video):
+    """Loop 1s of sound with a 0.5s pause: the sound must return every 1.5s without drifting."""
+    src = _make_with_pauses(app_root / "source" / f"beat{ext}", video)
+    project = Project.create_or_open("Demo")
+    assert project.loop_inputs() == [src]
+    job = project.loop_job(src, 1_010, 2_010, 20, 500)
+    written = media.make_loop(job)
+    project.log(LOOP, [job], [written])
+    assert written == app_root / "target" / "Demo" / "looped" / f"beat_loop{ext}"
+    assert abs(_duration_s(written) - 30) < 0.1
+
+    out = subprocess.run([FFMPEG, "-i", str(written), "-af", "silencedetect=noise=-35dB:d=0.3", "-f", "null", "-"],
+                         capture_output=True, text=True).stderr
+    starts = [float(s) for s in re.findall(r"silence_start: ([\d.]+)", out)]
+    assert len(starts) == 20
+    assert all(abs(s - (1 + 1.5 * i)) < 0.06 for i, s in enumerate(starts))
+    if video:   # the picture must go black in step with the silence
+        out = subprocess.run([FFMPEG, "-i", str(written), "-vf", "blackdetect=d=0.3", "-an", "-f", "null", "-"],
+                             capture_output=True, text=True).stderr
+        black = [float(s) for s in re.findall(r"black_start:([\d.]+)", out)]
+        assert len(black) == 20
+        assert all(abs(s - (1 + 1.5 * i)) < 0.1 for i, s in enumerate(black))
+    entry = json.loads(project.log_path.read_text(encoding="utf-8"))[0]
+    assert (entry["stage"], entry["loops"], entry["pause_ms"]) == ("loop", 20, 500)
+
+
+def test_loop_without_pause_is_seamless(app_root):
+    src = _make(app_root / "source" / "tone.wav", False)
+    project = Project.create_or_open("Demo")
+    written = media.make_loop(project.loop_job(src, 18_000, None, 3, 0))
+    assert abs(_duration_s(written) - 6) < 0.02
+    assert media.find_sound_sections(written, 0.01, -35) == [(0, None)]
+
+
+def test_loop_video_without_audio(app_root):
+    src = app_root / "source" / "mute.mp4"
+    subprocess.run([FFMPEG, "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=duration=2", str(src)], check=True)
+    written = media.make_loop(Project.create_or_open("Demo").loop_job(src, 0, None, 3, 250))
+    assert abs(_duration_s(written) - 6.75) < 0.1

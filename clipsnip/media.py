@@ -7,7 +7,9 @@ import re
 import shutil
 import subprocess
 import sys
-from dataclasses import dataclass
+import tempfile
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 VIDEO_EXTS = {
@@ -120,21 +122,36 @@ class CutJob:
         return None if self.end_ms is None else self.end_ms - self.start_ms
 
 
+@dataclass
+class LoopJob:
+    """Play source[start_ms:end_ms] `count` times, each followed by `gap_ms` of
+    silence (and black, for video). end_ms None means to the end of the source."""
+
+    source: Path
+    start_ms: int
+    end_ms: int | None
+    count: int
+    gap_ms: int
+    output: Path
+
+
 def build_command(ffmpeg: str, job: CutJob) -> list[str]:
-    ext = job.output.suffix.lower()
     cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y"]
     if job.start_ms > 0:
         cmd += ["-ss", f"{job.start_ms / 1000:.3f}"]
     cmd += ["-i", str(job.source)]
     if job.duration_ms is not None:
         cmd += ["-t", f"{job.duration_ms / 1000:.3f}"]
+    return cmd + _output_args(job.output)
+
+
+def _output_args(output: Path) -> list[str]:
+    ext = output.suffix.lower()
     if ext in AUDIO_EXTS:
-        cmd += ["-vn"]  # drop embedded cover art etc.
+        streams = ["-vn"]  # drop embedded cover art etc.
     else:
-        cmd += ["-map", "0:v:0?", "-map", "0:a:0?", "-sn", "-dn"]
-    cmd += _ENCODE_ARGS.get(ext, [])
-    cmd += [str(job.output)]
-    return cmd
+        streams = ["-map", "0:v:0?", "-map", "0:a:0?", "-sn", "-dn"]
+    return streams + _ENCODE_ARGS.get(ext, []) + [str(output)]
 
 
 def _run(cmd: list[str]) -> subprocess.CompletedProcess:
@@ -194,23 +211,81 @@ def find_sound_sections(source: Path, quiet_s: float, threshold_db: float,
 
 
 def cut(job: CutJob, ffmpeg: str | None = None) -> Path:
-    """Cut the job; returns the written file. Falls back to a universally
-    supported container (mp4 for video, wav for audio) if the source's own
-    container can't be written."""
+    """Cut the job; returns the written file (see _write)."""
     ffmpeg = ffmpeg or find_ffmpeg()
-    job.output.parent.mkdir(parents=True, exist_ok=True)
-    result = _run(build_command(ffmpeg, job))
-    if result.returncode == 0 and job.output.is_file() and job.output.stat().st_size > 0:
-        return job.output
+    return _write(job.output, lambda out: build_command(ffmpeg, replace(job, output=out)))
+
+
+def make_loop(job: LoopJob, ffmpeg: str | None = None) -> Path:
+    """Write the loop; returns the written file (see _write).
+
+    One pass is rendered losslessly to a temporary file, which is then repeated
+    while encoding, so that compression adds no gaps where the passes join."""
+    ffmpeg = ffmpeg or find_ffmpeg()
+    info = _run([ffmpeg, "-hide_banner", "-i", str(job.source)]).stderr
+    has_audio = re.search(r"Stream #0:\d+.*: Audio:", info) is not None
+    has_video = not is_audio(job.source) and re.search(r"Stream #0:\d+.*: Video:", info) is not None
+
+    cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-ss", f"{job.start_ms / 1000:.3f}"]
+    if job.end_ms is not None:
+        cmd += ["-t", f"{(job.end_ms - job.start_ms) / 1000:.3f}"]
+    cmd += ["-i", str(job.source)]
+    gap = job.gap_ms / 1000
+    audio = "aresample=async=1:first_pts=0"   # silence where the audio starts late or has holes
+    pass_name = "pass.mkv" if has_video else "pass.wav"
+    entry = f"file {pass_name}\n"
+    length: list[str] = []
+    if has_video:
+        end_ms = job.end_ms
+        if end_ms is None:
+            found = re.search(r"Duration: (\d+):(\d+):([\d.]+)", info)
+            if not found:
+                raise RuntimeError(f"Could not read the length of {job.source.name}")
+            h, m, s = found.groups()
+            end_ms = round((int(h) * 3600 + int(m) * 60 + float(s)) * 1000)
+        # Both streams get exactly the same length, so they can't drift apart over many passes.
+        total = (end_ms - job.start_ms) / 1000 + gap
+        video = f"trim=end={total:.3f}"
+        if gap:
+            video = f"tpad=stop_duration={gap:.3f}:color=black," + video
+        cmd += ["-map", "0:v:0", "-vf", video, "-c:v", "libx264", "-preset", "ultrafast", "-qp", "0",
+                "-pix_fmt", "yuv420p"]
+        if has_audio:
+            cmd += ["-map", "0:a:0", "-af", f"{audio},apad,atrim=end={total:.3f}", "-c:a", "pcm_s24le"]
+        entry += f"duration {total:.3f}\n"
+        length = ["-t", f"{total * job.count:.3f}"]
+    else:
+        if gap:
+            audio += f",apad=pad_dur={gap:.3f}"
+        cmd += ["-map", "0:a:0", "-af", audio, "-c:a", "pcm_s24le"]
+
+    with tempfile.TemporaryDirectory(prefix="clipsnip-", ignore_cleanup_errors=True) as tmp:
+        result = _run(cmd + [str(Path(tmp) / pass_name)])
+        if result.returncode != 0:
+            raise RuntimeError(result.stderr.strip() or "ffmpeg failed")
+        playlist = Path(tmp) / "list.txt"
+        playlist.write_text(entry * job.count, encoding="utf-8")
+        return _write(job.output, lambda out: [
+            ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-i", str(playlist),
+            *length, *_output_args(out)])
+
+
+def _write(output: Path, command: Callable[[Path], list[str]]) -> Path:
+    """Run command(output) and return the written file. Falls back to a universally
+    supported container (mp4 for video, wav for audio) if the requested one can't
+    be written."""
+    output.parent.mkdir(parents=True, exist_ok=True)
+    result = _run(command(output))
+    if result.returncode == 0 and output.is_file() and output.stat().st_size > 0:
+        return output
 
     error = result.stderr.strip()
-    if job.output.exists():
-        os.remove(job.output)
-    fallback_ext = ".wav" if is_audio(job.source) else ".mp4"
-    if job.output.suffix.lower() != fallback_ext:
-        fallback = CutJob(job.source, job.start_ms, job.end_ms, job.output.with_suffix(fallback_ext))
-        result = _run(build_command(ffmpeg, fallback))
-        if result.returncode == 0 and fallback.output.is_file():
-            return fallback.output
+    if output.exists():
+        os.remove(output)
+    fallback = output.with_suffix(".wav" if is_audio(output) else ".mp4")
+    if fallback != output:
+        result = _run(command(fallback))
+        if result.returncode == 0 and fallback.is_file():
+            return fallback
         error += "\n" + result.stderr.strip()
     raise RuntimeError(error or "ffmpeg failed")
