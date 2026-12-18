@@ -99,9 +99,12 @@ class TascamPage(QWidget):
             QMessageBox.warning(self, "Can't read this backup", str(exc))
             return
         self.file_label.setText(f"<b>{self.backup.song}</b> &nbsp; {path}")
-        for items, checked in ((self.backup.tracks, True), (self.backup.recordings, False)):
+        unreadable = self.backup.unreadable
+        for items, start, checked in (
+            (self.backup.tracks, self.backup.start, True),
+            (self.backup.recordings, 0, bool(unreadable)),
+        ):
             for item in items:
-                start = self.backup.start if checked else item.start
                 length = media.format_time((item.end - start) * 1000 // tascam.SAMPLE_RATE, with_ms=True)
                 row = QListWidgetItem(f"{item.label}    {length}")
                 row.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable)
@@ -110,6 +113,10 @@ class TascamPage(QWidget):
                 self.list.addItem(row)
         if not self.list.count():
             self.result_label.setText("This song has no recorded audio.")
+        elif unreadable:
+            self.result_label.setText(
+                f"{', '.join(unreadable)} {'has' if len(unreadable) == 1 else 'have'} edits that can't be read. "
+                "The complete recordings are listed instead, without those edits.")
         self._update()
 
     def _checked(self) -> list[tascam.Item]:

@@ -13,7 +13,9 @@ NONE = 0xFFFFFFFF
 
 
 def make_backup(path, sources, tracks):
-    """sources: list of sample lists. tracks: {number: [(start, source index, skip, length)]}"""
+    """sources: list of sample lists. tracks: {number: [(start, source index, skip, length)]}
+
+    A fifth number in a region overrides the second copy of its length."""
     cont = bytearray(0x10000)
     free = iter(range(0x4000, 0x10000, 0x40))
 
@@ -42,10 +44,10 @@ def make_backup(path, sources, tracks):
         put(tree, w0=tree, w6=len(regions), w9=leaves[0] if leaves else NONE)
         for i, group in enumerate(groups):
             put(leaves[i], w1=0x90010000 | len(group), w3=leaves[i + 1] if i + 1 < len(leaves) else NONE)
-            for j, (start, source, skip, length) in enumerate(group):
+            for j, (start, source, skip, length, *other) in enumerate(group):
                 node = next(free)
                 put(leaves[i], **{f"w{4 + 2 * j}": node, f"w{5 + 2 * j}": start})
-                put(node, w0=node, w7=skip, w8=length, w9=addresses[source], w10=skip, w11=length, w14=start)
+                put(node, w0=node, w7=skip, w8=other[0] if other else length, w9=addresses[source], w10=skip, w11=length, w14=start)
 
     offset = 0x800 + len(cont) + 0x10
     header = bytearray(0x800)
@@ -98,6 +100,23 @@ def test_punch_in_gaps_and_replaced_takes(tmp_path):
     # recordings that aren't played in full can still be saved whole
     assert [r.suffix for r in backup.recordings] == ["recording1", "recording3"]
     assert read_wav(tascam.extract(backup, backup.recordings[0], tmp_path / "r.wav")) == take
+
+
+def test_outdated_second_length_is_ignored_for_a_whole_recording(tmp_path):
+    take = ramp(1, 2 * BLOCK_SAMPLES)
+    backup = tascam.read_backup(make_backup(tmp_path / "s.001", [take], {1: [(9, 0, 0, len(take), BLOCK_SAMPLES)]}))
+    assert backup.unreadable == backup.recordings == ()
+    assert read_wav(tascam.extract(backup, backup.tracks[0], tmp_path / "t.wav")) == take
+
+
+def test_unknown_edits_still_give_the_recordings(tmp_path):
+    one, two = ramp(1, 1_000), ramp(7_000, 500)
+    backup = tascam.read_backup(make_backup(
+        tmp_path / "s.001", [one, two], {1: [(0, 0, 100, 800, 300)], 2: [(0, 1, 0, 500)]}))
+    assert backup.unreadable == ("Track 1",)
+    assert [t.label for t in backup.tracks] == ["Track 2"]
+    assert [r.suffix for r in backup.recordings] == ["recording1"]
+    assert read_wav(tascam.extract(backup, backup.recordings[0], tmp_path / "r.wav")) == one
 
 
 def test_empty_song(tmp_path):

@@ -42,7 +42,7 @@ The **Tascam import** screen (Ctrl+4) gets the audio out of song backups made by
 2. Untick any you don't want and press **Save as WAV**. Each track becomes a 16-bit, 44.1 kHz mono WAV file in `source\`, named `<backup>_track1.wav` and so on, with exactly the recorded samples. Silence before the first track starts is left out, and the tracks stay in step with each other.
 3. **Open the first one in Split →** carries on with the normal workflow.
 
-A recording that no track plays in full, such as a take that was partly replaced, is listed as well, unticked. Level, pan, effects and other mixer settings are not applied. Tascam doesn't publish this format; it was worked out from a real backup, so a song with unusual edits may be refused.
+A recording that no track plays in full, such as a take that was partly replaced, is listed as well, unticked. Level, pan, effects and other mixer settings are not applied. Tascam doesn't publish this format; it was worked out from real backups. If a track has edits ClipSnip can't read, it says so and offers the complete recordings instead.
 
 ### Auto clip at quiet parts
 Instead of marking cuts by hand, let ClipSnip find the pauses in a file's audio (for a video, its audio track). It works in stages 1 and 2.

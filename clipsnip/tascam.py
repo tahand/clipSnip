@@ -34,6 +34,10 @@ class BackupError(ValueError):
     """The file isn't a backup this module understands."""
 
 
+class _UnknownEdit(Exception):
+    """A track was edited in a way this module doesn't understand."""
+
+
 @dataclass(frozen=True)
 class Source:
     """One recording: `length` samples from byte `offset` of the backup file."""
@@ -75,6 +79,7 @@ class Backup:
     song: str
     tracks: tuple[Item, ...]
     recordings: tuple[Item, ...]   # recordings that no track plays in full, e.g. replaced takes
+    unreadable: tuple[str, ...] = ()   # tracks with unknown edits; their recordings are in `recordings`
 
     @property
     def start(self) -> int:
@@ -128,18 +133,23 @@ def _read(path: Path) -> Backup:
         raise BackupError(f"{path.name} has an audio layout this version can't read "
                           f"({used} blocks are listed, {blocks} are stored)")
 
-    tracks = []
+    tracks, unreadable = [], []
     for number, address in enumerate(struct.unpack_from(">8I", cont, _TRACK_POINTERS), 1):
         if address in _NONE:
             continue
-        regions = tuple(_regions(nodes, nodes[address][5], sources))
+        try:
+            regions = tuple(_regions(nodes, nodes[address][5], sources))
+        except _UnknownEdit:
+            unreadable.append(f"Track {number}")
+            continue
         if regions:
             tracks.append(Item(f"Track {number}", f"track{number}", regions))
 
     played = {r.source for t in tracks for r in t.regions if r.length == r.source.length}
     recordings = [Item(f"Recording {i} (complete, as recorded)", f"recording{i}", (Region(0, s, 0, s.length),))
                   for i, s in enumerate(sources.values(), 1) if s.length and s not in played]
-    return Backup(path, _text(header[0x18:0x20]) or path.stem, tuple(tracks), tuple(recordings))
+    return Backup(path, _text(header[0x18:0x20]) or path.stem, tuple(tracks), tuple(recordings),
+                  tuple(unreadable))
 
 
 def _regions(nodes: "_Nodes", tree: int, sources: dict[int, Source]) -> list[Region]:
@@ -147,10 +157,14 @@ def _regions(nodes: "_Nodes", tree: int, sources: dict[int, Source]) -> list[Reg
     for address in nodes.tree_items(tree):
         node = nodes[address]
         source, skip, length, start = sources.get(node[9]), node[10], node[11], node[14]
-        # Words 7 and 8 repeat the offset and length. If they ever differ, the region was
-        # edited in a way not seen yet: better to say so than to save the wrong audio.
-        if source is None or (node[7], node[8]) != (skip, length) or skip + length > source.length:
-            raise BackupError("This song has edits that this version can't read")
+        if source is None or skip + length > source.length:
+            raise _UnknownEdit
+        # Words 7 and 8 normally repeat the offset and length. On one real song word 8 was a
+        # whole number of blocks and far too short, while the song's end point agreed with
+        # word 11, so a region that plays its entire recording is taken at its word. Any other
+        # difference hasn't been seen: better to say so than to save the wrong audio.
+        if (node[7], node[8]) != (skip, length) and (node[7], skip, length) != (0, 0, source.length):
+            raise _UnknownEdit
         if length:
             found.append(Region(start, source, skip, length))
     found.sort(key=lambda r: r.start)
