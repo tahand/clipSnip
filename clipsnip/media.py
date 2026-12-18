@@ -1,8 +1,9 @@
-"""Media format knowledge and ffmpeg snippet extraction."""
+"""Media format knowledge and ffmpeg cutting."""
 
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -22,7 +23,7 @@ MEDIA_EXTS = VIDEO_EXTS | AUDIO_EXTS
 _H264_AAC = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
              "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k"]
 
-# Encoder arguments per output extension. Snippets are re-encoded (not stream
+# Encoder arguments per output extension. Cuts are re-encoded (not stream
 # copied) so they start exactly where requested rather than on a keyframe.
 _ENCODE_ARGS: dict[str, list[str]] = {
     ".mp4": _H264_AAC + ["-movflags", "+faststart"],
@@ -92,38 +93,41 @@ def format_time(ms: int, with_ms: bool = False) -> str:
     return f"{text}.{milli // 100:d}" if with_ms else text
 
 
-def _file_time(ms: int) -> str:
+def file_time(ms: int) -> str:
+    """Time formatted for use in a file name, e.g. 00-12-04.5"""
     h, rem = divmod(max(0, int(ms)), 3_600_000)
     m, rem = divmod(rem, 60_000)
     s, milli = divmod(rem, 1000)
     return f"{h:02d}-{m:02d}-{s:02d}.{milli // 100:d}"
 
 
-def snippet_filename(index: int, source: Path, start_ms: int, end_ms: int, ext: str | None = None) -> str:
-    stem = "".join(c if c.isalnum() or c in " -_." else "_" for c in source.stem).strip() or "media"
-    return f"{index:03d}_{stem[:60]}_{_file_time(start_ms)}_to_{_file_time(end_ms)}{ext or source.suffix.lower()}"
+def safe_stem(path: Path) -> str:
+    stem = "".join(c if c.isalnum() or c in " -_.()" else "_" for c in path.stem).strip()
+    return stem[:80] or "media"
 
 
 @dataclass
-class SnippetJob:
+class CutJob:
+    """Copy source[start_ms:end_ms] to output. end_ms None means to the end of the source."""
+
     source: Path
     start_ms: int
-    end_ms: int
+    end_ms: int | None
     output: Path
 
     @property
-    def duration_ms(self) -> int:
-        return self.end_ms - self.start_ms
+    def duration_ms(self) -> int | None:
+        return None if self.end_ms is None else self.end_ms - self.start_ms
 
 
-def build_command(ffmpeg: str, job: SnippetJob) -> list[str]:
+def build_command(ffmpeg: str, job: CutJob) -> list[str]:
     ext = job.output.suffix.lower()
-    cmd = [
-        ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
-        "-ss", f"{job.start_ms / 1000:.3f}",
-        "-i", str(job.source),
-        "-t", f"{job.duration_ms / 1000:.3f}",
-    ]
+    cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y"]
+    if job.start_ms > 0:
+        cmd += ["-ss", f"{job.start_ms / 1000:.3f}"]
+    cmd += ["-i", str(job.source)]
+    if job.duration_ms is not None:
+        cmd += ["-t", f"{job.duration_ms / 1000:.3f}"]
     if ext in AUDIO_EXTS:
         cmd += ["-vn"]  # drop embedded cover art etc.
     else:
@@ -139,8 +143,58 @@ def _run(cmd: list[str]) -> subprocess.CompletedProcess:
                           creationflags=flags, stdin=subprocess.DEVNULL)
 
 
-def extract_snippet(job: SnippetJob, ffmpeg: str | None = None) -> Path:
-    """Cut the snippet; returns the written file. Falls back to a universally
+def sound_sections(silences: list[tuple[float, float | None]], end_s: float, quiet_s: float,
+                   pad_ms: int = 250, min_ms: int = 100) -> list[tuple[int, int | None]]:
+    """The (start_ms, end_ms) sections between `silences`; end_ms None = end of file.
+
+    `end_s` is where the audio ends; a silence end of None means it lasts until then.
+    Up to `pad_ms` of quiet is kept around each section so speech isn't cut off
+    abruptly. Sounds shorter than `min_ms` (clicks) are dropped."""
+    pad = min(pad_ms, int(quiet_s * 1000) // 2)  # never lets neighbouring sections overlap
+    sections: list[tuple[int, int | None]] = []
+    pos = 0      # where the sound since the last silence began
+    for start_s, stop_s in silences:
+        start = max(0, round(start_s * 1000))
+        if start - pos >= min_ms:
+            sections.append((max(0, pos - pad), start + pad))
+        if stop_s is None or stop_s >= end_s - 0.05:
+            return sections
+        pos = round(stop_s * 1000)
+    if end_s * 1000 - pos >= min_ms:
+        sections.append((max(0, pos - pad), None))
+    return sections
+
+
+_SILENCE = re.compile(r"silence_(start|end): (-?[\d.]+(?:e[-+]?\d+)?)")
+_STATS_TIME = re.compile(r"time=(\d+):(\d+):([\d.]+)")
+
+
+def find_sound_sections(source: Path, quiet_s: float, threshold_db: float,
+                        ffmpeg: str | None = None) -> list[tuple[int, int | None]]:
+    """Sections of `source` separated by at least `quiet_s` seconds in which its
+    audio track stays below `threshold_db` (dBFS)."""
+    result = _run([ffmpeg or find_ffmpeg(), "-hide_banner", "-i", str(source), "-map", "0:a:0",
+                   "-af", f"silencedetect=noise={threshold_db:g}dB:d={quiet_s:g}", "-f", "null", "-"])
+    if result.returncode != 0:
+        if "matches no streams" in result.stderr:
+            raise RuntimeError(f"{source.name} has no audio track, so quiet parts can't be found")
+        raise RuntimeError(result.stderr.strip() or "ffmpeg failed")
+
+    silences: list[tuple[float, float | None]] = []
+    for kind, value in _SILENCE.findall(result.stderr):
+        if kind == "start":
+            silences.append((float(value), None))
+        elif silences:
+            silences[-1] = (silences[-1][0], float(value))
+    times = _STATS_TIME.findall(result.stderr)
+    if not times:
+        raise RuntimeError(f"Could not read the audio of {source.name}")
+    h, m, s = times[-1]
+    return sound_sections(silences, int(h) * 3600 + int(m) * 60 + float(s), quiet_s)
+
+
+def cut(job: CutJob, ffmpeg: str | None = None) -> Path:
+    """Cut the job; returns the written file. Falls back to a universally
     supported container (mp4 for video, wav for audio) if the source's own
     container can't be written."""
     ffmpeg = ffmpeg or find_ffmpeg()
@@ -154,7 +208,7 @@ def extract_snippet(job: SnippetJob, ffmpeg: str | None = None) -> Path:
         os.remove(job.output)
     fallback_ext = ".wav" if is_audio(job.source) else ".mp4"
     if job.output.suffix.lower() != fallback_ext:
-        fallback = SnippetJob(job.source, job.start_ms, job.end_ms, job.output.with_suffix(fallback_ext))
+        fallback = CutJob(job.source, job.start_ms, job.end_ms, job.output.with_suffix(fallback_ext))
         result = _run(build_command(ffmpeg, fallback))
         if result.returncode == 0 and fallback.output.is_file():
             return fallback.output

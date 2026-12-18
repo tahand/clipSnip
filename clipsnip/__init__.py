@@ -1,4 +1,4 @@
-"""ClipSnip - capture snippets from audio/video files, with a look-back pre-roll."""
+"""ClipSnip - split and clip audio/video files in workflow stages."""
 
-__version__ = "1.0.0"
+__version__ = "1.2.0"
 APP_NAME = "ClipSnip"

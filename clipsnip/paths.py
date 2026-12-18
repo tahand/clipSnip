@@ -3,8 +3,8 @@
 The application folder is the folder containing ClipSnip.exe when built, or the
 repository root when running from source. It always contains:
 
-    source/   media files to snip from
-    target/   one sub folder per project, holding that project's snippets
+    source/   media files to work on (input to stage 1, Split)
+    target/   one sub folder per project, with split/ and clipped/ stage outputs
 """
 
 from __future__ import annotations

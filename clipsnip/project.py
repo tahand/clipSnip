@@ -1,4 +1,9 @@
-"""Projects: a project is a named sub folder of target/ holding its snippets."""
+"""Projects and workflow stages.
+
+A project is a named sub folder of target/. Files move through the stages:
+
+    source/  --(1. Split)-->  target/<project>/split/  --(2. Clip)-->  target/<project>/clipped/
+"""
 
 from __future__ import annotations
 
@@ -7,13 +12,31 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from typing import Iterable
 
 from . import media
-from .paths import target_dir
+from .paths import source_dir, target_dir
 
-LOG_NAME = "snippets.json"
+LOG_NAME = "workflow.json"
+MIN_LENGTH_MS = 100
 _INVALID = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
+
+
+@dataclass(frozen=True)
+class Stage:
+    number: int
+    key: str
+    title: str
+    folder: str          # output sub folder of the project
+    description: str
+
+
+SPLIT = Stage(1, "split", "Split", "split",
+              "Pick a source file, go to the point you want and split it into two files.")
+CLIP = Stage(2, "clip", "Clip", "clipped",
+             "Pick a split file, set where it should start and end, and save the clip.")
+STAGES = (SPLIT, CLIP)
 
 
 def sanitize_name(name: str) -> str:
@@ -30,38 +53,36 @@ def list_projects() -> list[str]:
     return sorted((p.name for p in root.iterdir() if p.is_dir()), key=str.lower)
 
 
-@dataclass
-class SnippetCapture:
-    """Tracks an in-progress snippet. Starting goes back `preroll_ms` from the
-    current play position, because you often only know you want something
-    after you've heard it."""
+def check_split(at_ms: int, duration_ms: int) -> None:
+    if at_ms < MIN_LENGTH_MS or (duration_ms > 0 and at_ms > duration_ms - MIN_LENGTH_MS):
+        raise ValueError("Move away from the very start or end of the file to split it")
 
-    preroll_ms: int = 5000
-    start_ms: int | None = None
-    source: Path | None = None
 
-    @property
-    def active(self) -> bool:
-        return self.start_ms is not None
+def check_clip(start_ms: int, end_ms: int) -> None:
+    if end_ms - start_ms < MIN_LENGTH_MS:
+        raise ValueError("The clip's end must be after its start")
 
-    def begin(self, source: Path, position_ms: int) -> int:
-        self.source = source
-        self.start_ms = max(0, int(position_ms) - self.preroll_ms)
-        return self.start_ms
 
-    def finish(self, position_ms: int) -> tuple[Path, int, int]:
-        if self.start_ms is None or self.source is None:
-            raise RuntimeError("No snippet in progress")
-        start, source = self.start_ms, self.source
-        self.cancel()
-        end = int(position_ms)
-        if end - start < 100:
-            raise ValueError("Snippet end is before (or at) its start - did you seek backwards?")
-        return source, start, end
+def media_files(folder: Path) -> list[Path]:
+    if not folder.is_dir():
+        return []
+    return sorted((p for p in folder.iterdir() if p.is_file() and media.is_media(p)),
+                  key=lambda p: p.name.lower())
 
-    def cancel(self) -> None:
-        self.start_ms = None
-        self.source = None
+
+def unique_outputs(folder: Path, stems: list[str], ext: str, taken: Iterable[str] = ()) -> list[Path]:
+    """Output paths for `stems` that clash with nothing in `folder` (any extension,
+    since a cut may fall back to .mp4/.wav) nor with `taken` (lower-case paths
+    without extension, for jobs still queued)."""
+    used = {str(p.with_suffix("")).lower() for p in folder.iterdir()} if folder.is_dir() else set()
+    used |= set(taken)
+    n = 1
+    while True:
+        suffix = "" if n == 1 else f" ({n})"
+        paths = [folder / f"{stem}{suffix}{ext}" for stem in stems]
+        if not any(str(p.with_suffix("")).lower() in used for p in paths):
+            return paths
+        n += 1
 
 
 @dataclass
@@ -78,8 +99,12 @@ class Project:
         if not clean:
             raise ValueError("Please enter a valid project name")
         project = cls(clean)
-        project.folder.mkdir(parents=True, exist_ok=True)
+        project.ensure_folders()
         return project
+
+    def ensure_folders(self) -> None:
+        for stage in STAGES:
+            self.output_dir(stage).mkdir(parents=True, exist_ok=True)
 
     def exists(self) -> bool:
         return self.folder.is_dir()
@@ -88,38 +113,58 @@ class Project:
     def log_path(self) -> Path:
         return self.folder / LOG_NAME
 
-    def snippet_files(self) -> list[Path]:
-        if not self.folder.is_dir():
-            return []
-        return sorted(p for p in self.folder.iterdir() if p.is_file() and media.is_media(p))
+    def input_dir(self, stage: Stage) -> Path:
+        """Each stage works on the files the previous stage produced."""
+        return source_dir() if stage.number == 1 else self.output_dir(STAGES[stage.number - 2])
 
-    def next_index(self) -> int:
-        highest = 0
-        for p in self.snippet_files():
-            head = p.name.split("_", 1)[0]
-            if head.isdigit():
-                highest = max(highest, int(head))
-        return highest + 1
+    def output_dir(self, stage: Stage) -> Path:
+        return self.folder / stage.folder
 
-    def new_job(self, source: Path, start_ms: int, end_ms: int, reserved: int = 0) -> media.SnippetJob:
-        """`reserved` = snippets already queued but not yet written to disk."""
-        name = media.snippet_filename(self.next_index() + reserved, source, start_ms, end_ms)
-        return media.SnippetJob(source, start_ms, end_ms, self.folder / name)
+    def output_files(self, stage: Stage) -> list[Path]:
+        return media_files(self.output_dir(stage))
 
-    def log_snippet(self, job: media.SnippetJob, written: Path) -> None:
+    def split_jobs(self, source: Path, at_ms: int, taken: Iterable[str] = ()) -> list[media.CutJob]:
+        stem = media.safe_stem(source)
+        first, second = unique_outputs(self.output_dir(SPLIT), [f"{stem}_part1", f"{stem}_part2"],
+                                       source.suffix.lower(), taken)
+        return [media.CutJob(source, 0, at_ms, first), media.CutJob(source, at_ms, None, second)]
+
+    def clip_job(self, source: Path, start_ms: int, end_ms: int | None,
+                 taken: Iterable[str] = ()) -> media.CutJob:
+        """end_ms None = keep everything up to the end of the file."""
+        (out,) = unique_outputs(self.output_dir(CLIP), [media.safe_stem(source)], source.suffix.lower(), taken)
+        return media.CutJob(source, start_ms, end_ms, out)
+
+    def auto_jobs(self, stage: Stage, source: Path, sections: list[tuple[int, int | None]],
+                  taken: Iterable[str] = ()) -> list[media.CutJob]:
+        """One job per section, written to the stage's output folder."""
+        label = "part" if stage == SPLIT else "clip"
+        stems = [f"{media.safe_stem(source)}_{label}{i}" for i in range(1, len(sections) + 1)]
+        outputs = unique_outputs(self.output_dir(stage), stems, source.suffix.lower(), taken)
+        return [media.CutJob(source, start, end, out) for (start, end), out in zip(sections, outputs)]
+
+    def log(self, stage: Stage, jobs: list[media.CutJob], written: list[Path],
+            auto: dict | None = None) -> None:
+        """`auto` holds the quiet settings when the cuts were found automatically."""
         entries = []
         if self.log_path.is_file():
             try:
                 entries = json.loads(self.log_path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 entries = []
-        entries.append({
-            "file": written.name,
-            "source": job.source.name,
-            "start": media.format_time(job.start_ms, with_ms=True),
-            "end": media.format_time(job.end_ms, with_ms=True),
-            "start_ms": job.start_ms,
-            "end_ms": job.end_ms,
-            "created": datetime.now().isoformat(timespec="seconds"),
-        })
+        entry: dict = {"stage": stage.key, "source": jobs[0].source.name,
+                       "files": [p.name for p in written]}
+        if auto is not None:
+            entry["auto"] = auto
+            entry["sections"] = [{"start_ms": j.start_ms, "end_ms": j.end_ms} for j in jobs]
+        elif stage == SPLIT:
+            entry["split_at"] = media.format_time(jobs[0].end_ms, with_ms=True)
+            entry["split_at_ms"] = jobs[0].end_ms
+        else:
+            job = jobs[0]
+            entry["start"] = media.format_time(job.start_ms, with_ms=True)
+            entry["end"] = "end of file" if job.end_ms is None else media.format_time(job.end_ms, with_ms=True)
+            entry["start_ms"], entry["end_ms"] = job.start_ms, job.end_ms
+        entry["created"] = datetime.now().isoformat(timespec="seconds")
+        entries.append(entry)
         self.log_path.write_text(json.dumps(entries, indent=2), encoding="utf-8")
